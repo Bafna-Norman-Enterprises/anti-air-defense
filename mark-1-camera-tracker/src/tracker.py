@@ -156,7 +156,8 @@ def draw_tgp_frame(
     img, mode_label, tracking_state, elapsed_sec, fps, lock_pct,
     dx, dy, error_px, pan, tilt, vel_total, servo_status="MOCK",
     app_sim=1.0, target_label="OPT-PINK",
-    track_id_label="TRK-01", tqi=99.0, flight_class="HOVER", active_tracks=0
+    track_id_label="TRK-01", tqi=99.0, flight_class="HOVER", active_tracks=0,
+    imm_mode="CRUISE", imm_prob=0.20
 ):
     """Draws a clean military Targeting Pod (TGP) perimeter HUD."""
     h, w = img.shape[:2]
@@ -210,6 +211,8 @@ def draw_tgp_frame(
                     RETICLE_GREEN if tqi >= 70.0 else RETICLE_AMBER, 1, cv2.LINE_AA)
         cv2.putText(img, flight_class[:9], (w - m - 82, 185), font, 0.34, (80, 220, 240), 1, cv2.LINE_AA)
         cv2.putText(img, track_id_label, (w - m - 82, 205), font, 0.36, HUD_WHITE, 1, cv2.LINE_AA)
+        imm_col = RETICLE_AMBER if imm_mode == "HIGH-G" else RETICLE_GREEN
+        cv2.putText(img, f"IMM {int(imm_prob * 100):02d}%", (w - m - 82, 223), font, 0.33, imm_col, 1, cv2.LINE_AA)
 
     # 5. Bottom Rail Indicators & Timer
     cv2.putText(img, target_label, (130, h - m + 5), font, 0.43, HUD_WHITE, 1, cv2.LINE_AA)
@@ -810,6 +813,8 @@ def main():
 
         # 7. Draw HUD
         active_tws_count = len([t for t in tm.tracks.values() if t.status in ("CONFIRMED", "COAST")])
+        imm_mode = primary.kf.active_mode if primary is not None else "CRUISE"
+        imm_prob = primary.kf.maneuver_prob if primary is not None else 0.20
         draw_tgp_boresight(display, frame_cx, frame_cy)
         draw_tgp_frame(
             display, mode_label, tracking_state, elapsed_sec, avg_fps, lock_pct,
@@ -820,6 +825,8 @@ def main():
             tqi=current_tqi,
             flight_class=current_flight_class,
             active_tracks=active_tws_count,
+            imm_mode=imm_mode,
+            imm_prob=imm_prob,
         )
 
         if continuous_recording:

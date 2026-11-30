@@ -309,6 +309,200 @@ class KalmanFilter2D:
         return float(self.x[0, 0]), float(self.x[1, 0])
 
 
+class IMMFilter2D:
+    """
+    Interacting Multiple Model (IMM) 2D Kalman Filter.
+
+    Runs two 6-state Constant Acceleration filters in parallel and blends them
+    dynamically every frame using Markov mode probabilities:
+      - Model 0 (CRUISE):  Low process noise (smooth, jitter-free hold on hover/cruise)
+      - Model 1 (HIGH-G):  High process noise (instant snap on throws, drops & bounces)
+    """
+
+    def __init__(
+        self,
+        cruise_accel_noise: float = 45.0,
+        maneuver_accel_noise: float = 650.0,
+        measurement_noise: float = 0.20,
+        max_coast_frames: int = 50,
+        gate_threshold: float = 25.0,
+        maneuver_gate_threshold: float = 900.0,
+    ):
+        self.gate_threshold = gate_threshold
+        self.maneuver_gate_threshold = maneuver_gate_threshold
+        self.max_coast_frames = max_coast_frames
+
+        self.models = [
+            KalmanFilter2D(
+                process_noise_accel=cruise_accel_noise,
+                measurement_noise=measurement_noise,
+                max_coast_frames=max_coast_frames,
+                gate_threshold=gate_threshold,
+                maneuver_gate_threshold=maneuver_gate_threshold,
+            ),
+            KalmanFilter2D(
+                process_noise_accel=maneuver_accel_noise,
+                measurement_noise=measurement_noise,
+                max_coast_frames=max_coast_frames,
+                gate_threshold=gate_threshold,
+                maneuver_gate_threshold=maneuver_gate_threshold,
+            ),
+        ]
+
+        # Markov transition probability matrix: Pi[i, j] = P(mode_j | mode_i)
+        self.trans_matrix = np.array([
+            [0.95, 0.05],
+            [0.12, 0.88],
+        ], dtype=np.float64)
+
+        self.mu = np.array([0.80, 0.20], dtype=np.float64)
+        self.c_bar = self.mu.copy()
+
+        self.x = np.zeros((6, 1), dtype=np.float64)
+        self.P = np.diag([50.0, 50.0, 100.0, 100.0, 250.0, 250.0]).astype(np.float64)
+        self.S = np.eye(2, dtype=np.float64)
+        self.S_inv = np.eye(2, dtype=np.float64)
+
+        self.initialized = False
+        self.frames_since_update = 0
+
+    def reset(self):
+        """Resets both sub-models and restores default mode probabilities."""
+        for m in self.models:
+            m.reset()
+        self.mu = np.array([0.80, 0.20], dtype=np.float64)
+        self.c_bar = self.mu.copy()
+        self.x.fill(0.0)
+        self.P = np.diag([50.0, 50.0, 100.0, 100.0, 250.0, 250.0]).astype(np.float64)
+        self.S = np.eye(2, dtype=np.float64)
+        self.S_inv = np.eye(2, dtype=np.float64)
+        self.initialized = False
+        self.frames_since_update = 0
+
+    def _combine_estimates(self):
+        """Computes the probability-weighted blended state x and covariance P."""
+        self.x = self.mu[0] * self.models[0].x + self.mu[1] * self.models[1].x
+        self.P = np.zeros((6, 6), dtype=np.float64)
+        for j in range(2):
+            diff = self.models[j].x - self.x
+            self.P += self.mu[j] * (self.models[j].P + diff @ diff.T)
+
+    def predict(self, dt: float) -> tuple[float, float]:
+        """Executes IMM Mixing -> Model-Conditioned Prediction -> State Combination."""
+        if not self.initialized:
+            return 0.0, 0.0
+
+        # 1. Mixing probabilities: c_bar[j] = sum_i Pi[i, j] * mu[i]
+        self.c_bar = self.trans_matrix.T @ self.mu
+        self.c_bar = np.maximum(self.c_bar, 1e-6)
+
+        mixed_x = []
+        mixed_P = []
+        for j in range(2):
+            w = (self.trans_matrix[:, j] * self.mu) / self.c_bar[j]
+            xj = w[0] * self.models[0].x + w[1] * self.models[1].x
+            Pj = np.zeros((6, 6), dtype=np.float64)
+            for i in range(2):
+                dx = self.models[i].x - xj
+                Pj += w[i] * (self.models[i].P + dx @ dx.T)
+            mixed_x.append(xj)
+            mixed_P.append(Pj)
+
+        for j in range(2):
+            self.models[j].x = mixed_x[j]
+            self.models[j].P = mixed_P[j]
+            self.models[j].predict(dt)
+
+        # 2. Combine predictions & precompute blended innovation covariance S for gating
+        self._combine_estimates()
+        H = self.models[0].H
+        R = self.models[0].R
+        self.S = H @ self.P @ H.T + R
+        try:
+            self.S_inv = np.linalg.inv(self.S)
+        except np.linalg.LinAlgError:
+            self.S_inv = np.linalg.pinv(self.S)
+
+        self.frames_since_update += 1
+        return float(self.x[0, 0]), float(self.x[1, 0])
+
+    def associate_and_gate(
+        self,
+        candidates: list[dict],
+        target_radius: float = 22.0,
+    ) -> tuple[Optional[dict], list[dict]]:
+        """Reuses Aerospace Nearest-Neighbor Data Association with blended IMM covariance."""
+        return KalmanFilter2D.associate_and_gate(self, candidates, target_radius=target_radius)
+
+    def update(self, z_x: float, z_y: float, is_maneuvering: bool = False) -> tuple[float, float]:
+        """Updates both models, computes Gaussian likelihoods, and updates mode weights."""
+        if not self.initialized:
+            for m in self.models:
+                m.update(z_x, z_y, is_maneuvering=False)
+            self.mu = np.array([0.80, 0.20], dtype=np.float64)
+            self._combine_estimates()
+            self.initialized = True
+            self.frames_since_update = 0
+            return float(self.x[0, 0]), float(self.x[1, 0])
+
+        z = np.array([[z_x], [z_y]], dtype=np.float64)
+
+        # 1. Compute Gaussian measurement likelihood for each model before update
+        likelihoods = np.zeros(2, dtype=np.float64)
+        for j, m in enumerate(self.models):
+            y = z - (m.H @ m.x)
+            d2 = float((y.T @ m.S_inv @ y)[0, 0])
+            det_s = max(float(np.linalg.det(m.S)), 1e-9)
+            likelihoods[j] = (1.0 / (2.0 * math.pi * math.sqrt(det_s))) * math.exp(-0.5 * min(d2, 60.0))
+
+        # 2. Update mode probabilities (clamped so neither model dies permanently)
+        unnorm = likelihoods * self.c_bar
+        denom = float(np.sum(unnorm))
+        if denom > 1e-15:
+            self.mu = unnorm / denom
+        else:
+            self.mu = np.array([0.20, 0.80], dtype=np.float64)  # Sudden outlier -> favor HIGH-G
+        self.mu = np.clip(self.mu, 0.03, 0.97)
+        self.mu /= float(np.sum(self.mu))
+
+        # 3. Update individual models & combine
+        for m in self.models:
+            m.update(z_x, z_y, is_maneuvering=is_maneuvering)
+
+        self._combine_estimates()
+        self.frames_since_update = 0
+        return float(self.x[0, 0]), float(self.x[1, 0])
+
+    @property
+    def is_coasting(self) -> bool:
+        return self.initialized and (0 < self.frames_since_update <= self.max_coast_frames)
+
+    @property
+    def is_lost(self) -> bool:
+        return not self.initialized or (self.frames_since_update > self.max_coast_frames)
+
+    @property
+    def velocity(self) -> tuple[float, float]:
+        return float(self.x[2, 0]), float(self.x[3, 0])
+
+    @property
+    def acceleration(self) -> tuple[float, float]:
+        return float(self.x[4, 0]), float(self.x[5, 0])
+
+    @property
+    def position(self) -> tuple[float, float]:
+        return float(self.x[0, 0]), float(self.x[1, 0])
+
+    @property
+    def maneuver_prob(self) -> float:
+        """Probability [0.03..0.97] that target is in HIGH-G maneuvering mode."""
+        return float(self.mu[1])
+
+    @property
+    def active_mode(self) -> str:
+        return "HIGH-G" if self.mu[1] >= 0.50 else "CRUISE"
+
+
 # ==========================================
 # STANDALONE VALIDATION BENCHMARK
 # ==========================================

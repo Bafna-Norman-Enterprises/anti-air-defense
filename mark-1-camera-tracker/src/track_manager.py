@@ -1,7 +1,7 @@
 import math
 import numpy as np
 from typing import Optional
-from kalman import KalmanFilter2D
+from kalman import IMMFilter2D
 from appearance import AppearanceModel
 
 
@@ -27,8 +27,9 @@ class Track:
         self.track_id = track_id
         self.label = f"TRK-{track_id:02d}"
 
-        self.kf = KalmanFilter2D(
-            process_noise_accel=650.0,
+        self.kf = IMMFilter2D(
+            cruise_accel_noise=45.0,
+            maneuver_accel_noise=650.0,
             measurement_noise=0.20,
             max_coast_frames=50,
             gate_threshold=25.0,

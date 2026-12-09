@@ -41,7 +41,7 @@ def run_scenario(
     sim_cam = VirtualCamera(width=FRAME_WIDTH, height=FRAME_HEIGHT, target_fps=60)
     sim_cam.flight_mode_idx = sim_cam.FLIGHT_MODES.index(flight_mode)
     sim_cam.show_decoys = decoys
-    sim_cam.frame_interval = 0.0  # Disable wall-clock sleep for fast headless T&E
+    sim_cam.frame_duration = 0.0  # Disable wall-clock sleep for fast headless T&E
     np.random.seed(42)
 
     tm = TrackManager(max_tracks=6, confirm_hits=3, max_tentative_misses=3, max_confirmed_misses=50)

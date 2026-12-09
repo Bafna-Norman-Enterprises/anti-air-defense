@@ -41,6 +41,14 @@ class VirtualCamera:
         # Gimbal orientation (degrees) - starts centered at 90.0 boresight
         self.cam_pan = 90.0
         self.cam_tilt = 90.0
+        self.cmd_pan = 90.0
+        self.cmd_tilt = 90.0
+
+        # MG90S Digital Twin Servo Physics (5V loaded C270 mount)
+        self.realistic_servo = True
+        self.servo_max_slew_dps = 480.0   # ~0.125s / 60 deg under camera load
+        self.servo_lag_tau = 0.022        # 22ms electromechanical response time
+        self.servo_deadband_deg = 0.12    # Gear backlash / PWM quantization deadband
 
         # Servo physical/software limits (degrees)
         self.pan_min = 15.0
@@ -104,8 +112,26 @@ class VirtualCamera:
 
     def set_gimbal_angles(self, pan: float, tilt: float):
         """Commands the virtual gimbal to a given Pan and Tilt angle (degrees)."""
-        self.cam_pan = float(np.clip(pan, self.pan_min, self.pan_max))
-        self.cam_tilt = float(np.clip(tilt, self.tilt_min, self.tilt_max))
+        self.cmd_pan = float(np.clip(pan, self.pan_min, self.pan_max))
+        self.cmd_tilt = float(np.clip(tilt, self.tilt_min, self.tilt_max))
+        if not self.realistic_servo:
+            self.cam_pan = self.cmd_pan
+            self.cam_tilt = self.cmd_tilt
+
+    def _step_servo_physics(self, dt: float):
+        """Simulates MG90S motor lag, max slew rate, and mechanical gear deadband."""
+        if not self.realistic_servo:
+            return
+        max_step = self.servo_max_slew_dps * dt
+        alpha = min(1.0, dt / (self.servo_lag_tau + dt))
+
+        for attr_cam, attr_cmd in (("cam_pan", "cmd_pan"), ("cam_tilt", "cmd_tilt")):
+            cur = getattr(self, attr_cam)
+            tgt = getattr(self, attr_cmd)
+            err = tgt - cur
+            if abs(err) > self.servo_deadband_deg:
+                step = float(np.clip(err * alpha, -max_step, max_step))
+                setattr(self, attr_cam, cur + step)
 
     def get_gimbal_angles(self) -> tuple[float, float]:
         """Returns the current (pan, tilt) angles of the gimbal mount in degrees."""
@@ -117,6 +143,8 @@ class VirtualCamera:
         self.target_tilt = 90.0
         self.cam_pan = 90.0
         self.cam_tilt = 90.0
+        self.cmd_pan = 90.0
+        self.cmd_tilt = 90.0
         self.v_pan = self.base_v_pan
         self.v_tilt = self.base_v_tilt
         self.sim_time = 0.0
@@ -128,6 +156,8 @@ class VirtualCamera:
 
     def _pace_frame(self):
         """Locks the simulator to target_fps using hybrid sleep + spin-wait."""
+        if self.frame_duration <= 0.0:
+            return
         self.next_frame_time += self.frame_duration
         now = time.perf_counter()
         remaining = self.next_frame_time - now
@@ -151,6 +181,9 @@ class VirtualCamera:
         dt = min(now - self.last_time, 0.05)
         self.last_time = now
         self.sim_time += dt
+
+        # Advance physical MG90S servo Digital Twin
+        self._step_servo_physics(dt)
 
         # Apply flight dynamics profile
         current_vx = self.v_pan

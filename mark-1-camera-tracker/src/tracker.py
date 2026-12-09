@@ -5,6 +5,7 @@ import time
 import csv
 import json
 import os
+import argparse
 from datetime import datetime
 from collections import deque
 from simulator import VirtualCamera
@@ -43,6 +44,7 @@ DATA_DIR = os.path.join(SCRIPT_DIR, "..", "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 CSV_PATH = os.path.join(DATA_DIR, "tracking_telemetry.csv")
 CALIBRATION_PATH = os.path.join(DATA_DIR, "hsv_calibration.json")
+RAW_VIDEO_PATH = os.path.join(DATA_DIR, "flight_capture.avi")
 
 # Default HSV Color Range for Pink / Magenta targets
 # S >= 50 rejects washed-out curtains and glasses glare; V >= 65 catches indoor matte 3D prints
@@ -326,15 +328,32 @@ def draw_lead_pipper(
     return lead_x, lead_y
 
 
-def main():
+def main(video_path: str = None):
     init_csv()
 
-    use_simulator = DEFAULT_USE_SIMULATOR
+    use_simulator = DEFAULT_USE_SIMULATOR if video_path is None else False
     sim_cam = VirtualCamera(width=FRAME_WIDTH, height=FRAME_HEIGHT, target_fps=60)
     webcam = None
+    video_cap = cv2.VideoCapture(video_path) if video_path is not None else None
+    if video_path is not None and (video_cap is None or not video_cap.isOpened()):
+        print(f"[WARNING] Could not open video '{video_path}'. Falling back to Simulator.")
+        video_path = None
+        video_cap = None
+        use_simulator = DEFAULT_USE_SIMULATOR
 
     def get_frame():
-        nonlocal webcam, use_simulator
+        nonlocal webcam, use_simulator, video_cap, video_path
+        if video_cap is not None:
+            ret, f = video_cap.read()
+            if not ret or f is None:
+                video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # Loop playback seamlessly
+                ret, f = video_cap.read()
+            if not ret or f is None:
+                return sim_cam.read()
+            if f.shape[1] != FRAME_WIDTH or f.shape[0] != FRAME_HEIGHT:
+                f = cv2.resize(f, (FRAME_WIDTH, FRAME_HEIGHT))
+            time.sleep(1.0 / 30.0)
+            return True, f
         if use_simulator:
             return sim_cam.read()
         else:
@@ -416,6 +435,7 @@ def main():
     manual_exposure = False
     exposure_val = -5
     continuous_recording = False
+    video_writer = None
 
     lower_hsv = LOWER_HSV.copy()
     upper_hsv = UPPER_HSV.copy()
@@ -432,13 +452,16 @@ def main():
     cv2.setMouseCallback(WINDOW_NAME, on_mouse_click)
 
     print("[BNE MARK 1] Optical Tracker Online.")
-    print("[CONTROLS] Click = Lock | N = Next | X = Blacklist | B = Zero BG | E = Exposure | [/] = Shutter | V = Record | F = Fullscreen | C = Cam/Sim | R = Reset | Q = Quit")
+    print("[CONTROLS] Click = Lock | N = Next | X = Blacklist | B = Zero BG | E = Exposure | [/] = Shutter | V = CSV Rec | G = Raw Video | F = Fullscreen | C = Cam/Sim | R = Reset | Q = Quit")
 
     while True:
         ret, frame = get_frame()
         if not ret:
             print("[ERROR] Failed to read frame.")
             break
+
+        if video_writer is not None:
+            video_writer.write(frame)
 
         curr_t = time.perf_counter()
         dt = max(min(curr_t - prev_t, 0.05), 1e-4)
@@ -803,8 +826,10 @@ def main():
         lock_pct = (locked_frames / total_frames) * 100.0
         elapsed_sec = curr_t - start_t
 
-        # Mode label (e.g. SIM:CRU, SIM:EVA, SIM:TRB or CAM)
-        if use_simulator:
+        # Mode label (e.g. SIM:CRU, SIM:EVA, SIM:TRB, VID:PLAY, or CAM)
+        if video_cap is not None:
+            mode_label = "VID:PLAY"
+        elif use_simulator:
             mode_label = f"SIM:{sim_cam.flight_mode[:3]}"
         else:
             mode_label = f"CAM:E{exposure_val}" if manual_exposure else "CAM:AUTO"
@@ -831,6 +856,8 @@ def main():
 
         if continuous_recording:
             draw_inverted_badge(display, "REC", 26, 45, bg_color=(60, 60, 220), text_color=HUD_WHITE)
+        if video_writer is not None:
+            draw_inverted_badge(display, "VID REC", 26, 66, bg_color=(60, 60, 220), text_color=HUD_WHITE)
 
         if curr_t < bg_flash_until:
             draw_inverted_badge(display, bg_flash_msg, frame_cx - 115, 45,
@@ -878,6 +905,18 @@ def main():
             bg_flash_msg = "FLIGHT RECORDING: ON" if continuous_recording else "FLIGHT RECORDING: OFF"
             bg_flash_until = curr_t + 1.5
             print(f"[TELEMETRY] Continuous Flight Recording: {'ON' if continuous_recording else 'OFF'} -> {CSV_PATH}")
+        elif key in (ord("g"), ord("G")):
+            if video_writer is None:
+                fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+                video_writer = cv2.VideoWriter(RAW_VIDEO_PATH, fourcc, 30.0, (FRAME_WIDTH, FRAME_HEIGHT))
+                bg_flash_msg = "RAW VIDEO REC: ON"
+                print(f"[VIDEO] Recording raw frames to {RAW_VIDEO_PATH}")
+            else:
+                video_writer.release()
+                video_writer = None
+                bg_flash_msg = "RAW VIDEO SAVED"
+                print(f"[VIDEO] Saved raw video -> {RAW_VIDEO_PATH}")
+            bg_flash_until = curr_t + 1.5
         elif key in (ord("e"), ord("E")):
             if not use_simulator and webcam is not None:
                 manual_exposure = not manual_exposure
@@ -1008,9 +1047,16 @@ def main():
     sim_cam.release()
     if webcam is not None:
         webcam.release()
+    if video_cap is not None:
+        video_cap.release()
+    if video_writer is not None:
+        video_writer.release()
     serial_gimbal.close()
     cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="BNE Mark 1 Optical Tracker")
+    parser.add_argument("--video", type=str, default=None, help="Optional path to raw video file for deterministic replay")
+    args = parser.parse_args()
+    main(video_path=args.video)
